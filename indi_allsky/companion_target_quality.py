@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from functools import lru_cache
 import math
 from pathlib import Path
+from typing import NamedTuple, Optional
 
 import cv2
 import ephem
@@ -18,6 +19,21 @@ from .lens_solver.projection import precessCatalog, predictAltAz
 FIELD_RADIUS = 12.0  # degrees around the target
 MIN_ALTITUDE = 18.0
 THUMBNAIL_SIZE = 1400
+
+
+class Reference(NamedTuple):
+    path: Path
+    model: dict
+    stars: int
+    gap: Optional[float]  # air minus sky in Celsius
+
+
+class _ClearFrame(NamedTuple):
+    source: Reference
+    catalog: tuple
+    visibility: float
+    directions: np.ndarray
+    visible: np.ndarray
 
 
 def _result(state, reason, matched=0, expected=0):
@@ -48,7 +64,7 @@ def _lights(location, timestamp):
     return math.degrees(ephem.Sun(observer).alt), direction
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=8)
 def _frame_stars(path, revision, size, latitude, longitude, stamp, precession, params, moon_vector):
     # The cached result contains catalogue measurements only, never full images.
     with Image.open(path) as image:
@@ -102,6 +118,108 @@ def frame_star_evidence(path, model, *, max_sun_altitude=None):
                         values['PRECESSION'], projection_values(model), None if moon is None else tuple(moon))
 
 
+def _visibility(catalog, mask, minimum):
+    """Fraction of catalog stars detected above the local false-match rate."""
+    _, _, _, hits, controls, background = catalog
+    count = int(mask.sum())
+    if count < minimum:
+        return None
+    chance = float(controls[mask].mean())
+    matched = int(hits[mask].sum())
+    sky = float(np.median(background[mask]))
+    if chance >= .35 or sky >= 220 or (sky <= 2 and matched < 3):
+        return None
+    return max(0., (matched / count - chance) / (1 - chance)), matched, count
+
+
+def _wide_sky(catalog):
+    # Use a fixed brightness limit and stay clear of trees near the horizon.
+    _, altitudes, magnitudes, *_ = catalog
+    return _visibility(catalog, (altitudes >= 30.) & (magnitudes <= 5.), 40)
+
+
+def _target_positions(model, coordinates):
+    latitude, longitude = model['location']
+    values = model['values']
+    return _sky_positions(np.asarray(coordinates, dtype=float), latitude + values['LATITUDE_OFFSET'],
+                          longitude + values['LONGITUDE_OFFSET'], model['observed_at'], values['PRECESSION'],
+                          projection_values(model), tuple(model['image_size']))
+
+
+def _clear_references(references, coordinates):
+    """Check the archived star counts against actual catalog matches."""
+    clear = []
+    for ref in references:
+        try:
+            catalog = frame_star_evidence(ref.path, ref.model, max_sun_altitude=-12.)
+            wide = _wide_sky(catalog) if catalog is not None else None
+            if wide is None or wide[0] < .65:
+                continue
+            alt, vectors, _, _, visible = _target_positions(ref.model, coordinates)
+        except (OSError, ValueError, KeyError, TypeError, Image.DecompressionBombError, cv2.error):
+            continue
+        clear.append(_ClearFrame(ref, catalog, wide[0], vectors, visible & (np.degrees(alt) >= MIN_ALTITUDE)))
+        if len(clear) == 2:
+            break
+    return clear
+
+
+def _cover(catalog, references, stars, gap):
+    """Return an overcast reason, an empty string for local comparison, or None if unusable."""
+    if not references:
+        return None
+    wide = _wide_sky(catalog)
+    if wide is None:
+        return None
+    visible = wide[0] / np.median([r.visibility for r in references])
+    total = stars / np.median([r.source.stars for r in references]) if stars is not None else None
+    gaps = [r.source.gap for r in references if r.source.gap is not None]
+    warmed = None
+    if gap is not None and gaps:
+        normal = np.median(gaps)
+        warmed = normal - gap >= max(6., .25 * normal)
+    # A flat image or unexplained loss of all stars may be a camera fault.
+    if np.ptp(catalog[5]) < 1. or (wide[1] < 4 and not warmed):
+        return None
+    if total is not None and total <= .25 and visible <= .30:
+        if warmed:
+            return 'Most stars have disappeared across the sky and the sky has warmed relative to the air.'
+        if warmed is None and visible <= .15 and total <= .15:
+            return 'Both the whole-image star count and catalog matches are far below the clear reference.'
+    return ''
+
+
+def _historical_field(catalog, direction, index, references, cover):
+    """Compare the same celestial field, including when most of the sky is cloudy."""
+    radius = math.cos(math.radians(FIELD_RADIUS))
+    local = np.dot(catalog[0], direction) >= radius
+    previous = [(ref.catalog, np.dot(ref.catalog[0], ref.directions[index]) >= radius)
+                for ref in references if ref.visible[index]]
+    for limit in (5.5, 5., 4.5, 4.):
+        sample = _visibility(catalog, local & (catalog[2] <= limit), 6)
+        if sample is None:
+            continue
+        earlier = [_visibility(other, mask & (other[2] <= limit), 6) for other, mask in previous]
+        # A cropped field or an earlier cloud in this direction is a poor baseline.
+        fraction, found, count = sample
+        rates = [row[0] for row in earlier if row and row[0] >= .55 and row[1] >= 5
+                 and abs(row[2] - count) <= .2 * count]
+        if not rates:
+            continue
+        # Approximate visibility bands, not calibrated telescope transparency.
+        # Preserve local openings even under widespread cloud cover.
+        relative = fraction / np.median(rates)
+        evidence = f'{found} of {count} catalog stars detected near the target.'
+        if relative >= .82 and found >= 5:
+            return _result('clear', evidence + ' Visibility is close to earlier clear images.', found, count)
+        if relative >= .55:
+            return _result('thin_cloud', evidence + ' Some stars have faded since the clear reference.', found, count)
+        if cover and relative <= .30:
+            return _result('overcast', evidence + ' ' + cover, found, count)
+        return _result('cloudy', evidence + ' Far fewer stars are visible than in earlier clear images.', found, count)
+    return None
+
+
 def _classify(catalog, direction, altitude):
     vectors, altitudes, mags, hits, controls, background = catalog
     cosine = np.dot(vectors, direction)
@@ -137,7 +255,7 @@ def _classify(catalog, direction, altitude):
     if fraction >= max(.60, .80 * efficiency) and found >= 5:
         return _result('clear', 'Most expected stars are visible in the target field.', found, count)
     if fraction <= .25 * efficiency and count * efficiency >= 5:
-        return _result('obscured', 'Few expected stars are visible compared with other fields at this altitude.',
+        return _result('cloudy', 'Few expected stars are visible compared with other fields at this altitude.',
                        found, count)
     reference_sky = np.median(background[comparison])
     if (found >= 2 and fraction < .75 * efficiency and count * efficiency - found >= 2.5
@@ -147,14 +265,8 @@ def _classify(catalog, direction, altitude):
     return _result('unknown', 'The local star count and background are inconclusive.', found, count)
 
 
-def assess_targets(path, model, coordinates, *, night, exposure, gain):
-    """One evidence-based estimate per J2000 target, for this exposure only.
-
-    A same-image reference shares exposure, gain and image processing. A wholly
-    starless frame supplies no baseline to distinguish clouds from equipment
-    problems. A clear classification means visible stars, not a calibrated
-    measurement of telescope transparency.
-    """
+def assess_targets(path, model, coordinates, *, night, exposure, gain, stars=None, gap=None, references=()):
+    """Estimate star visibility at each target, falling back to this image at startup."""
     def unknown(reason):
         return [_result('unknown', reason) for _ in coordinates]
 
@@ -171,26 +283,21 @@ def assess_targets(path, model, coordinates, *, night, exposure, gain):
         return unknown('Exposure or gain is unavailable.')
 
     try:
-        size = tuple(model['image_size'])
-        latitude, longitude = model['location']
         stamp = model['observed_at']
-        sun_alt, moon = _lights((latitude, longitude), stamp)
+        sun_alt, moon = _lights(model['location'], stamp)
         if sun_alt > -12:
             return unknown('The sky is too bright for a reliable star comparison during twilight.')
-        params = projection_values(model)
-        values = model['values']
-        latitude += values['LATITUDE_OFFSET']
-        longitude += values['LONGITUDE_OFFSET']
-        precession = values['PRECESSION']
-        alt, vectors, x, y, visible = _sky_positions(np.asarray(coordinates, dtype=float),
-                                                     latitude, longitude, stamp, precession, params, size)
-        margin = .025 * params[3]
+        size = model['image_size']
+        alt, vectors, x, y, visible = _target_positions(model, coordinates)
+        margin = .025 * projection_values(model)[3]
         near_edge = (x < margin) | (y < margin) | (x >= size[0]-margin) | (y >= size[1]-margin)
         catalog = frame_star_evidence(path, model)
     except (OSError, ValueError, KeyError, TypeError, Image.DecompressionBombError, cv2.error):
         return unknown('The saved image or its frame geometry could not be read.')
+    clear = _clear_references(references, coordinates)
+    cover = _cover(catalog, clear, stars, gap)
     result = []
-    for direction, altitude, in_image, edge in zip(vectors, np.degrees(alt), visible, near_edge):
+    for i, (direction, altitude, in_image, edge) in enumerate(zip(vectors, np.degrees(alt), visible, near_edge)):
         if not in_image or altitude <= 0:
             result.append(_result('unknown', 'Target is outside the visible sky in this frame.'))
         elif altitude < MIN_ALTITUDE:
@@ -200,5 +307,6 @@ def assess_targets(path, model, coordinates, *, night, exposure, gain):
         elif moon is not None and np.dot(direction, moon) > math.cos(math.radians(18)):
             result.append(_result('unknown', 'Moon glare may affect the target field.'))
         else:
-            result.append(_classify(catalog, direction, altitude))
+            measured = _historical_field(catalog, direction, i, clear, cover) if cover is not None else None
+            result.append(measured or _classify(catalog, direction, altitude))
     return result

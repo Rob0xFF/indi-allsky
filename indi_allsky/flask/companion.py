@@ -17,7 +17,7 @@ from ..companion_targets import (
     resolve_coordinates, resolve_name,
 )
 from .base_views import BaseView
-from .companion_charts import companion_charts, sensor_probes
+from .companion_charts import companion_charts, sensor_probes, temperature_channels, temperature_gap
 from .companion_horizon import observed_horizon, setup_id
 from .misc import login_optional_media
 
@@ -167,8 +167,11 @@ def companion_target_request(view):
         if view.camera.local and view.local_images_allowed:
             from ..companion_target_quality import assess_targets
             path = companion_archive_path(entry)
-            result['qualities'] = assess_targets(path, model, coordinates, night=entry.night,
-                                                exposure=entry.exposure, gain=entry.gain)
+            channels = temperature_channels(view.camera, view.indi_allsky_config)
+            result['qualities'] = assess_targets(
+                path, model, coordinates, night=entry.night, exposure=entry.exposure, gain=entry.gain,
+                stars=entry.stars, gap=temperature_gap(entry.data, channels),
+                references=quality_references(view, entry, model, channels))
             if plan_model is not None and entry.night and path is not None:
                 profile = companion_observed_horizon(view, entry, model)
                 if profile and sensitivity in profile.get('sensitivity_curves', {}):
@@ -297,6 +300,34 @@ def companion_archive_path(entry):
         return path
     except (OSError, RuntimeError, ValueError):
         return None
+
+
+def quality_references(view, entry, model, channels):
+    """Read only earlier, comparable local exposures from this camera pose."""
+    from ..companion_target_quality import Reference
+    from .views import virtualsky_frame_alignment
+
+    image = view.model
+    # Bound image reads even during cloudy nights. A high star count is
+    # only a shortlist: the catalog check decides which images qualify.
+    rows = image.query.filter_by(
+        camera_id=entry.camera_id, dayDate=entry.dayDate, night=True, exclude=False,
+        width=entry.width, height=entry.height, gain=entry.gain, binmode=entry.binmode,
+    ).filter(
+        image.id < entry.id, image.stars >= 20,
+        image.exposure.between(entry.exposure * .95, entry.exposure * 1.05),
+        image.data['star_alignment']['id'].as_string() == model['id'],
+    ).order_by(image.stars.desc(), image.id).limit(3).all()
+    setup = setup_id(entry, model)
+    for row in rows:
+        pose = virtualsky_frame_alignment(view, row)
+        if not pose or pose.get('observed_at') is None or pose['observed_at'] >= model['observed_at']:
+            continue
+        if setup_id(row, pose) != setup:
+            continue
+        path = companion_archive_path(row)
+        if path is not None:
+            yield Reference(path, pose, row.stars, temperature_gap(row.data, channels))
 
 
 def companion_observed_horizon(view, entry, model):

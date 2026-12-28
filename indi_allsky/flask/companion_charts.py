@@ -6,6 +6,7 @@ import math
 from sqlalchemy import and_, extract, func, or_
 
 from ..sensors_mapping import build_slot_label_map, resolve_temp_unit
+from ..sensor_health import custom_chart_values
 from .models import IndiAllSkyDbImageTable as Image
 
 
@@ -83,6 +84,27 @@ def _slots(camera, config):
         slots['sensor_user_8'] = 'camera_sqm'
     slots['jsqm'] = 'jsqm'
     return slots
+
+
+def temperature_channels(camera, config):
+    """Use the same air and sky probes that are offered in the Companion charts."""
+    slots = _slots(camera, config)
+    return tuple(next((key for key, name in slots.items() if name == kind), None) for kind in ('air', 'sky'))
+
+
+def temperature_gap(data, channels):
+    """Air minus sky in Celsius at capture time. Missing probes are optional."""
+    if not all(channels) or not isinstance(data, dict):
+        return None
+    air, sky = custom_chart_values(data, channels)
+    unit = data.get('temp_display')
+    if not isinstance(unit, str) or (data.get('sensor_valid_mask') is None and air == sky == 0):
+        return None
+    air = _sample(air, 'air', unit, '°C')
+    sky = _sample(sky, 'sky', unit, '°C')
+    if air is None or sky is None or not (-80 <= air <= 65 and -120 <= sky <= 65):
+        return None
+    return air - sky
 
 
 def _sample(value, kind, stored_temp_unit, display_temp_unit):
