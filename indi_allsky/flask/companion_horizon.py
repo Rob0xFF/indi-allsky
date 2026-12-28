@@ -145,7 +145,7 @@ def observed_horizon(view, entry, model, archive_path):
     # Replaying an old photograph must never replace a live station's reference.
     replay = abs(time.time() - stamp) > max(180, 3 * (entry.exposure or 0) + 60)
     # Version only the cache, preserving setup IDs used by manually marked ends.
-    root = Path(tempfile.gettempdir()) / 'indi_allsky_cache' / f'companion-horizons-v2-{os.getuid()}'
+    root = Path(tempfile.gettempdir()) / 'indi_allsky_cache' / f'companion-horizons-v3-{os.getuid()}'
     path = root / f'{scope}-{key}{"-replay" if replay else ""}.json'
     memory = current_app.extensions.setdefault('companion_horizon_fallback', OrderedDict())
     state = memory.get(path) or _read(path)

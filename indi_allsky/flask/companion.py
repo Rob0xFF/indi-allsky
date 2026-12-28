@@ -12,7 +12,8 @@ from ..star_alignment import read_alignment_status
 from ..companion_astronomy import camera_timezone, night_ephemeris
 from ..companion_battery import battery_reading
 from ..companion_targets import (
-    OnlineCatalogUnavailable, UnknownTargetName, marker_coordinates, project_horizon_line, project_targets,
+    DEFAULT_SENSITIVITY, SKYLINE_LEVELS, OnlineCatalogUnavailable, UnknownTargetName,
+    marker_coordinates, project_horizon_line, project_targets,
     resolve_coordinates, resolve_name,
 )
 from .base_views import BaseView
@@ -40,6 +41,8 @@ class CompanionView(BaseView):
         return render_template(
             'companion.html',
             camera_id=camera_id,
+            skyline_levels=SKYLINE_LEVELS,
+            skyline_default=DEFAULT_SENSITIVITY,
             refresh_ms=int(min(30, max(5, period + 1)) * 1000),
             stale_ms=int(max(90, 2 * cadence + 15) * 1000),
         )
@@ -113,8 +116,9 @@ def companion_target_request(view):
         coordinates = marker_coordinates(request.args.getlist('target'))
         sensitivity = request.args.get('skyline_sensitivity')
         if sensitivity is not None and (not details or len(request.args.getlist('skyline_sensitivity')) != 1
-                                        or not re.fullmatch('[1-5]', sensitivity)):
-            raise ValueError('Skyline sensitivity must be an integer from 1 to 5 with window settings.')
+                                        or sensitivity not in map(str, SKYLINE_LEVELS)):
+            raise ValueError(f'Skyline sensitivity must be an integer from {SKYLINE_LEVELS[0]} '
+                             f'to {SKYLINE_LEVELS[-1]} with window settings.')
         if not details and any(key in request.args for key in ('path_end_at', 'path_end_setup', 'edit_path')):
             raise ValueError('Editing a target path requires window settings.')
         if details:

@@ -10,7 +10,7 @@ from PIL import Image
 
 from .aligned_media import projection_values
 from .companion_target_quality import _lights, _sky_positions, frame_star_evidence
-from .companion_targets import project_horizontal_pixels, rotate_horizontal
+from .companion_targets import DEFAULT_SENSITIVITY, SKYLINE_LEVELS, project_horizontal_pixels, rotate_horizontal
 from .lens_solver.catalog import loadCatalog
 
 
@@ -22,10 +22,12 @@ _AZ = np.arange(0., 360., _RESOLUTION)
 _BRANCH_ALT = np.arange(0., 90., .125)
 _BRANCH_AZ = np.arange(0., 360., STEP)
 _CHECK_AZ = np.arange(0., 360., 4.)
-# Minimum local contrast for fine silhouettes, ordered from low to high
-# sensitivity. Evaluate all levels on the same connected components.
-_BRANCH_CONTRAST = np.array([.56, .46, .32, .24, .16])
-DEFAULT_SENSITIVITY = 3
+# Minimum contrast at the tip, ordered from low to high sensitivity.
+_BRANCH_CONTRAST = np.array([.88, .75, .65, .56, .46, .32, .24, .16, .13, .10, .07])
+# At the three highest levels also follow fainter ridges along the branch.
+# Each tuple limits the minimum drop in grey levels, drop relative to sky,
+# and maximum brightness as a fraction of the local background.
+_FAINT_RIDGES = ((5., .20, .77), (5., .18, .80), (4., .16, .83))
 
 
 def _thumbnail_star_bearings(gray, model):
@@ -214,43 +216,52 @@ def _branch_map(geometry, size):
     return indexes
 
 
-def _branch_tops(gray, indexes, sky_level, min_contrast=_BRANCH_CONTRAST[DEFAULT_SENSITIVITY - 1]):
+def _branch_tops(gray, indexes, sky_level):
     """Resolve dark, grounded limbs before resampling, including branches with sky beneath."""
     # Suppress image noise before closing the gaps between branches. Otherwise
     # a chain of dark sky pixels can attach an entire sector to the ground.
     smooth = cv2.GaussianBlur(gray, (5, 5), .95)
     # Local contrast also picks up thin branches against a brighter sky.
     local = cv2.morphologyEx(smooth, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
-    ridge = (local - smooth >= max(6., .23 * sky_level)) & (smooth < .73 * local)
-    dark = ((smooth < .58 * sky_level) | ridge).astype(np.uint8)
-    # Bridge a single sampling gap along a limb, without filling open sky below it.
-    dark = cv2.morphologyEx(dark, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    drop = local - smooth
+    dark_ground = smooth < .58 * sky_level
     # Caption outlines and glare can look like dark ridges. Exclude the immediate
     # surroundings of bright ink and saturated lamps from candidate components.
     ink = (gray > min(240., max(64., 2.1 * sky_level))).astype(np.uint8)
-    near_ink = cv2.dilate(ink, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
-    dark[near_ink != 0] = 0
-    count, components = cv2.connectedComponents(dark)
+    near_ink = cv2.dilate(ink, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) != 0
     valid = indexes >= 0
     first = np.argmax(valid, axis=0)
     cols = np.arange(indexes.shape[1])
-    seeds = np.unique(components.ravel()[indexes[first, cols][valid[first, cols]]])
-    supported = np.zeros(count, dtype=bool)
-    supported[seeds] = True
-    supported[0] = False
-    land = supported[components.ravel()[indexes]] & valid
-    top = len(_BRANCH_ALT) - 1 - np.argmax(land[::-1], axis=0)
-    base = np.clip(top, 0, len(_BRANCH_ALT) - 10)
-    # Contrast immediately above the tip distinguishes a sharp foreground edge
-    # from a gradual cloud/vignetting threshold or an edge at the sensor crop.
-    # Measure contrast on a sharper copy to retain narrow branches on small sensors.
+    bottom = indexes[first, cols][valid[first, cols]]
+    # Measure tip contrast on a sharper copy to retain narrow branches on small sensors.
     light = cv2.GaussianBlur(gray, (3, 3), .55).ravel()[indexes]
-    above = np.median(light[base + np.array([[3], [5], [8]]), cols], axis=0)
-    below = np.minimum(light[base, cols], light[np.maximum(first, base-1), cols])
-    reliable = (land.any(axis=0) & (base == top) & (top > first + 1) & valid[-1]
-                & valid[base+8, cols] & (above >= .65 * sky_level) & (above < 3 * sky_level + 10))
-    contrast = (above - below.astype(float)) / max(25., sky_level)
-    return np.where(reliable & (contrast >= min_contrast), _BRANCH_ALT[base] + .125, np.nan)
+
+    def trace(min_drop, sky_fraction, local_fraction, min_contrast):
+        ridge = (drop >= max(min_drop, sky_fraction * sky_level)) & (smooth < local_fraction * local)
+        dark = (dark_ground | ridge).astype(np.uint8)
+        # Bridge a single sampling gap. Even faint ridges must be connected to land.
+        dark = cv2.morphologyEx(dark, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        dark[near_ink] = 0
+        count, components = cv2.connectedComponents(dark)
+        supported = np.zeros(count, dtype=bool)
+        supported[components.ravel()[bottom]] = True
+        supported[0] = False
+        land = supported[components.ravel()[indexes]] & valid
+        top = len(_BRANCH_ALT) - 1 - np.argmax(land[::-1], axis=0)
+        base = np.clip(top, 0, len(_BRANCH_ALT) - 10)
+        above = np.median(light[base + np.array([[3], [5], [8]]), cols], axis=0)
+        below = np.minimum(light[base, cols], light[np.maximum(first, base-1), cols])
+        reliable = (land.any(axis=0) & (base == top) & (top > first + 1) & valid[-1]
+                    & valid[base+8, cols] & (above >= .65 * sky_level) & (above < 3 * sky_level + 10))
+        contrast = (above - below.astype(float)) / max(25., sky_level)
+        return np.where(reliable & (contrast >= min_contrast), _BRANCH_ALT[base] + .125, np.nan)
+
+    # Preserve the original ridge mask through the former maximum. A fainter
+    # pass may join two limbs, so keep any stronger tips it no longer resolves.
+    tips = trace(6., .23, .73, _BRANCH_CONTRAST[:, None])
+    for i, ridge in enumerate(_FAINT_RIDGES, start=len(tips) - len(_FAINT_RIDGES)):
+        tips[i] = np.fmax(tips[i-1], trace(*ridge, _BRANCH_CONTRAST[i]))
+    return tips
 
 
 @lru_cache(maxsize=16)
@@ -288,8 +299,7 @@ def _measure_frame(path, revision, model_json):
                                         -np.radians(values['LONGITUDE_OFFSET']))
     edges, floors = _outline(polar, valid, np.degrees(sky_az) % 360, np.degrees(sky_alt), sky_level)
     geometry = json.dumps({k: model[k] for k in ('values', 'location', 'image_size')}, sort_keys=True)
-    tips = _branch_tops(gray, _branch_map(geometry, gray.shape[::-1]), sky_level,
-                        _BRANCH_CONTRAST[:, None])
+    tips = _branch_tops(gray, _branch_map(geometry, gray.shape[::-1]), sky_level)
     return edges, floors, tips
 
 
@@ -393,7 +403,7 @@ def measure_horizon(frames):
     floors = np.maximum(lower[left], lower[right])
     # Keep one physical measurement. Only the planning curve varies between
     # viewers. Switching the slider never reopens a photo or changes a setup ID.
-    heights, limits = _profile_edges(coarse, floors, tips[:, DEFAULT_SENSITIVITY - 1])
+    heights, limits = _profile_edges(coarse, floors, tips[:, SKYLINE_LEVELS.index(DEFAULT_SENSITIVITY)])
     default = _estimated_envelope(heights, limits)
     curves = {}
     if default is not None:
@@ -402,8 +412,8 @@ def measure_horizon(frames):
         for direction, combine in ((-1, np.minimum), (1, np.maximum)):
             previous = default
             level = DEFAULT_SENSITIVITY + direction
-            while 1 <= level <= len(_BRANCH_CONTRAST):
-                samples = _profile_edges(coarse, floors, tips[:, level - 1])
+            while level in SKYLINE_LEVELS:
+                samples = _profile_edges(coarse, floors, tips[:, SKYLINE_LEVELS.index(level)])
                 candidate = _estimated_envelope(*samples)
                 if candidate is not None:
                     previous = combine(previous, candidate).tolist()

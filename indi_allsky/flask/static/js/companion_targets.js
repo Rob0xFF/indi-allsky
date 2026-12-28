@@ -246,15 +246,18 @@ class CompanionTargets {
         this.sensitivity = document.getElementById('skyline-sensitivity');
         const sensitivityKey = this.key + '-skyline-sensitivity';
         const showLevel = () => {
-            const names = ['Lowest', 'Low', 'Normal', 'High', 'Highest'];
-            const name = names[Number(this.sensitivity.value) - 1];
+            const offset = Number(this.sensitivity.value) - Number(this.sensitivity.defaultValue);
+            const name = offset < 0 ? 'Low −' + Math.abs(offset) : offset > 0 ? 'High +' + offset : 'Normal';
             document.getElementById('skyline-level').textContent = name;
             this.sensitivity.setAttribute('aria-valuetext', name);
         };
         const restoreLevel = () => {
             let saved;
             try { saved = localStorage.getItem(sensitivityKey); } catch (_) {}
-            this.sensitivity.value = /^[1-5]$/.test(saved) ? saved : '3';
+            const level = Number(saved);
+            const valid = Number.isInteger(level) && String(level) === saved &&
+                level >= Number(this.sensitivity.min) && level <= Number(this.sensitivity.max);
+            this.sensitivity.value = valid ? saved : this.sensitivity.defaultValue;
             showLevel();
         };
         restoreLevel();
@@ -748,13 +751,14 @@ class CompanionTargets {
         const points = [], qualities = [], windows = [], projected = [];
         let skyline = [], setup = null;
         const selected = this.selectedIndex();
+        const sensitivity = this.sensitivity.value;
         try {
             // Batch large lists to fit browser and server URL limits.
             for (let i = 0; i < this.targets.length; i += 32) {
                 const batch = this.targets.slice(i, i + 32);
                 const params = [['target_settings', JSON.stringify(this.settings.value)],
                     ...batch.map(t => ['target', t.ra_deg + ',' + t.dec_deg])];
-                if (this.frameId) params.push(['frame', this.frameId], ['skyline_sensitivity', this.sensitivity.value]);
+                if (this.frameId) params.push(['frame', this.frameId], ['skyline_sensitivity', sensitivity]);
                 if (this.frameId && selected >= i && selected < i + batch.length) params.push(['edit_path', selected - i]);
                 const ends = batch.map(t => this.savedEnd(t));
                 if (ends.some(Boolean)) params.push(['path_end_setup', this.setupId], ...ends.map(t => ['path_end_at', t]));

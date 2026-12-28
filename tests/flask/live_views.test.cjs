@@ -67,6 +67,7 @@ function browser(view, {sidebar = view !== 'companion', livePath = 'latest', sav
         return elements.get(id);
     }
     el('companion').dataset = {cameraId: '3', refreshMs: '30000', staleMs: '90000', endpoint: '/indi-allsky/js/companion?camera_id=3'};
+    Object.assign(el('skyline-sensitivity'), {min: '-2', max: '8', defaultValue: '3'});
     el('live-view').dataset = {interval: '31000', endpoint: '/indi-allsky/js/' + livePath + '?camera_id=3&night=auto'};
     if (sidebar) el('sidebar-live-status').dataset = {endpoint: '/indi-allsky/js/latest?camera_id=3&night=auto'};
     el('status_text').innerHTML = '<div>Status: <span data-station-state>RUNNING</span></div>';
@@ -513,7 +514,7 @@ test('skyline sensitivity works even behind an obstacle and changes only on rele
     const before = requests().length;
     slider.value = '2'; slider.input(); slider.value = '1'; slider.input();
     assert.equal(requests().length, before);
-    assert.equal(slider['aria-valuetext'], 'Lowest');
+    assert.equal(slider['aria-valuetext'], 'Low −2');
     slider.change();
     assert.equal(requests().length, before + 1);
     assert.equal(requests().at(-1).url.searchParams.get('skyline_sensitivity'), '1');
@@ -521,6 +522,16 @@ test('skyline sensitivity works even behind an obstacle and changes only on rele
     assert.match(b.el('observed-skyline').d, /^M250.00 50.00/);
     assert.equal(saved.get(key), JSON.stringify(targets));
     assert.equal(browser('companion', {saved}).el('skyline-sensitivity').value, '1');
+    for (const [value, label] of [['-2', 'Low −5'], ['0', 'Low −3'], ['8', 'High +5'], ['3', 'Normal']]) {
+        slider.value = value;
+        slider.input();
+        assert.equal(slider['aria-valuetext'], label);
+        assert.equal(b.el('skyline-level').textContent, label);
+        slider.change();
+        assert.equal(requests().at(-1).url.searchParams.get('skyline_sensitivity'), value);
+        await reply(.1, .2);
+        assert.equal(browser('companion', {saved}).el('skyline-sensitivity').value, value);
+    }
     select.value = ''; select.change();
     assert.equal(b.el('skyline-tools').hidden, true);
 });
