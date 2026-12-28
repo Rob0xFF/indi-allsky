@@ -234,12 +234,43 @@ def test_horizontal_track_and_capture_marker_share_the_fitted_lens():
     [('path_end_at', '2026-11-14T19:15:00')], [('path_end_at', '2026-11-14T19:15:00+01:00')],
     [('path_end_at', ''), ('path_end_at', '')], [('edit_path', '-1')], [('edit_path', '1')],
     [('edit_path', '0'), ('edit_path', '0')], [('path_end_setup', 'a' * 65)],
+    [('skyline_sensitivity', '0')], [('skyline_sensitivity', '6')], [('skyline_sensitivity', '2.5')],
+    [('skyline_sensitivity', '1'), ('skyline_sensitivity', '3')],
 ])
 def test_manual_path_rejects_ambiguous_or_invalid_requests(station, extra):
     client, _ = station
     query = [('camera_id', 1), ('frame', 1), ('target', '0,90'), ('target_settings', '{}')]
     response = client.get('/companion', query_string=query + extra)
     assert response.status_code == 400 and response.json['error']
+
+
+def test_skyline_slider_selects_same_overlay_and_forecast_without_changing_shared_profile(station, monkeypatch):
+    from indi_allsky.flask import companion
+    from indi_allsky import companion_target_quality
+    client, view = station
+    view.getCameraPrivacyLatLong = lambda _: (51.5, 0.)
+    db.session.get(Camera, 1).local = True
+    db.session.commit()
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 11, 14, 18, 30, 10, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(companion, 'datetime', Clock)
+    monkeypatch.setattr(companion, 'companion_archive_path', lambda entry: Path('one.jpg'))
+    monkeypatch.setattr(companion_target_quality, 'assess_targets', lambda *args, **kw: [{}])
+    shared = dict(step_deg=90., altitudes=[None] * 4, image_floor=[None] * 4,
+                  envelope=[30.] * 4, sensitivity_curves={'1': [15.] * 4, '5': [60.] * 4})
+    monkeypatch.setattr(companion, 'companion_observed_horizon', lambda *args: shared)
+    params = dict(camera_id=1, target='0,90', frame=1, target_settings='{}')
+    rows = [client.get('/companion', query_string=dict(params, **extra)).json for extra in
+            ({'skyline_sensitivity': 5}, {'skyline_sensitivity': 1}, {}, {'skyline_sensitivity': 3})]
+    assert len({r['setup_id'] for r in rows}) == 1
+    assert [r['windows'][0]['limit_deg'] for r in rows] == [60., 15., 30., 30.]
+    for r, height in zip(rows, (60., 15., 30., 30.)):
+        assert r['skyline'] == companion_targets.project_horizon_line(solution(), [(height, a) for a in (0, 90, 180, 270, 0)])
+    assert shared['envelope'] == [30.] * 4
 
 
 def test_manual_path_uses_current_setup_exact_endpoint_and_only_selected_editor(station, monkeypatch):

@@ -111,6 +111,10 @@ def companion_target_request(view):
         if (not details or 'frame' in request.args) and (frame is None or not 0 < frame <= 2**63 - 1):
             raise ValueError('Invalid image ID.')
         coordinates = marker_coordinates(request.args.getlist('target'))
+        sensitivity = request.args.get('skyline_sensitivity')
+        if sensitivity is not None and (not details or len(request.args.getlist('skyline_sensitivity')) != 1
+                                        or not re.fullmatch('[1-5]', sensitivity)):
+            raise ValueError('Skyline sensitivity must be an integer from 1 to 5 with window settings.')
         if not details and any(key in request.args for key in ('path_end_at', 'path_end_setup', 'edit_path')):
             raise ValueError('Editing a target path requires window settings.')
         if details:
@@ -163,6 +167,10 @@ def companion_target_request(view):
                                                 exposure=entry.exposure, gain=entry.gain)
             if plan_model is not None and entry.night and path is not None:
                 profile = companion_observed_horizon(view, entry, model)
+                if profile and sensitivity in profile.get('sensitivity_curves', {}):
+                    # The cache is shared across viewers. Select a request-local curve
+                    # for both the overlay and all target and Moon calculations.
+                    profile = dict(profile, envelope=profile['sensitivity_curves'][sensitivity])
 
     setup = setup_id(entry, plan_model) if plan_model else None
     rejected = {}

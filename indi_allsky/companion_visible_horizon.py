@@ -22,6 +22,10 @@ _AZ = np.arange(0., 360., _RESOLUTION)
 _BRANCH_ALT = np.arange(0., 90., .125)
 _BRANCH_AZ = np.arange(0., 360., STEP)
 _CHECK_AZ = np.arange(0., 360., 4.)
+# Minimum local contrast for fine silhouettes, ordered from low to high
+# sensitivity. Evaluate all levels on the same connected components.
+_BRANCH_CONTRAST = np.array([.56, .46, .32, .24, .16])
+DEFAULT_SENSITIVITY = 3
 
 
 def _thumbnail_star_bearings(gray, model):
@@ -210,11 +214,12 @@ def _branch_map(geometry, size):
     return indexes
 
 
-def _branch_tops(gray, indexes, sky_level):
+def _branch_tops(gray, indexes, sky_level, min_contrast=_BRANCH_CONTRAST[DEFAULT_SENSITIVITY - 1]):
     """Resolve dark, grounded limbs before resampling, including branches with sky beneath."""
-    # A local dark ridge can persist where a thin branch only partially covers a
-    # pixel. A global threshold alone would lose that branch against brighter sky.
-    smooth = cv2.GaussianBlur(gray, (3, 3), .55)
+    # Suppress image noise before closing the gaps between branches. Otherwise
+    # a chain of dark sky pixels can attach an entire sector to the ground.
+    smooth = cv2.GaussianBlur(gray, (5, 5), .95)
+    # Local contrast also picks up thin branches against a brighter sky.
     local = cv2.morphologyEx(smooth, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
     ridge = (local - smooth >= max(6., .23 * sky_level)) & (smooth < .73 * local)
     dark = ((smooth < .58 * sky_level) | ridge).astype(np.uint8)
@@ -238,13 +243,14 @@ def _branch_tops(gray, indexes, sky_level):
     base = np.clip(top, 0, len(_BRANCH_ALT) - 10)
     # Contrast immediately above the tip distinguishes a sharp foreground edge
     # from a gradual cloud/vignetting threshold or an edge at the sensor crop.
-    light = smooth.ravel()[indexes]
+    # Measure contrast on a sharper copy to retain narrow branches on small sensors.
+    light = cv2.GaussianBlur(gray, (3, 3), .55).ravel()[indexes]
     above = np.median(light[base + np.array([[3], [5], [8]]), cols], axis=0)
     below = np.minimum(light[base, cols], light[np.maximum(first, base-1), cols])
     reliable = (land.any(axis=0) & (base == top) & (top > first + 1) & valid[-1]
-                & valid[base+8, cols] & (above >= .65 * sky_level) & (above < 3 * sky_level + 10)
-                & (above - below.astype(float) >= max(6., .24 * sky_level)))
-    return np.where(reliable, _BRANCH_ALT[base] + .125, np.nan)
+                & valid[base+8, cols] & (above >= .65 * sky_level) & (above < 3 * sky_level + 10))
+    contrast = (above - below.astype(float)) / max(25., sky_level)
+    return np.where(reliable & (contrast >= min_contrast), _BRANCH_ALT[base] + .125, np.nan)
 
 
 @lru_cache(maxsize=16)
@@ -282,7 +288,8 @@ def _measure_frame(path, revision, model_json):
                                         -np.radians(values['LONGITUDE_OFFSET']))
     edges, floors = _outline(polar, valid, np.degrees(sky_az) % 360, np.degrees(sky_alt), sky_level)
     geometry = json.dumps({k: model[k] for k in ('values', 'location', 'image_size')}, sort_keys=True)
-    tips = _branch_tops(gray, _branch_map(geometry, gray.shape[::-1]), sky_level)
+    tips = _branch_tops(gray, _branch_map(geometry, gray.shape[::-1]), sky_level,
+                        _BRANCH_CONTRAST[:, None])
     return edges, floors, tips
 
 
@@ -322,6 +329,21 @@ def _estimated_envelope(heights, floors):
         tips = _upper_slopes(np.where(np.isfinite(heights), heights, -np.inf))
         estimate = np.maximum(tips, np.minimum(estimate, ceiling))
     return np.round(np.clip(estimate, 0., 90.), 3).tolist()
+
+
+def _profile_edges(coarse, floors, tips):
+    if len(tips) == 1:
+        tip = tips[0]
+        neighbors = np.fmax(np.roll(tip, 1), np.roll(tip, -1))
+        # One isolated high pixel has no independent confirmation on the first exposure.
+        return np.fmax(coarse, np.where(neighbors >= tip - 3., tip, np.nan)), floors
+    ordered = np.sort(np.where(np.isfinite(tips), tips, -np.inf), axis=0)
+    highest, second = ordered[-1], ordered[-2]
+    # The highest edge must recur even if a third frame loses the tip. A single
+    # tall feature may be a cloud. Do not claim a physical line below it.
+    stable = np.isfinite(second) & (second >= highest - .875)
+    heights = np.where(stable, highest, np.where(highest <= coarse + 1., coarse, np.nan))
+    return heights, np.where(np.isfinite(heights) | (floors < highest), np.nan, floors)
 
 
 def measure_horizon(frames):
@@ -369,29 +391,34 @@ def measure_horizon(frames):
     right = np.ceil(pos).astype(int) % len(broad)
     coarse = broad[left] + (pos - left) * (broad[right] - broad[left])
     floors = np.maximum(lower[left], lower[right])
+    # Keep one physical measurement. Only the planning curve varies between
+    # viewers. Switching the slider never reopens a photo or changes a setup ID.
+    heights, limits = _profile_edges(coarse, floors, tips[:, DEFAULT_SENSITIVITY - 1])
+    default = _estimated_envelope(heights, limits)
+    curves = {}
+    if default is not None:
+        # A new sample in a gap can tilt an interpolated line. Enforce that
+        # turning sensitivity down can never mask more sky than before.
+        for direction, combine in ((-1, np.minimum), (1, np.maximum)):
+            previous = default
+            level = DEFAULT_SENSITIVITY + direction
+            while 1 <= level <= len(_BRANCH_CONTRAST):
+                samples = _profile_edges(coarse, floors, tips[:, level - 1])
+                candidate = _estimated_envelope(*samples)
+                if candidate is not None:
+                    previous = combine(previous, candidate).tolist()
+                curves[str(level)] = previous
+                level += direction
+
     if initial:
-        tip = tips[0]
-        neighbors = np.fmax(np.roll(tip, 1), np.roll(tip, -1))
-        # One isolated high pixel has no independent confirmation on the first
-        # exposure. A continuous limb may still contribute to the planning curve.
-        heights = np.fmax(coarse, np.where(neighbors >= tip - 3., tip, np.nan))
-        envelope = _estimated_envelope(heights, floors)
-        if envelope is None:
+        if default is None:
             return None
         return {'step_deg': STEP, 'altitudes': [None] * len(heights), 'image_floor': [None] * len(heights),
-                'envelope': envelope, 'frames': 1, 'quality': 'estimated'}
-    ordered = np.sort(np.where(np.isfinite(tips), tips, -np.inf), axis=0)
-    highest, second = ordered[-1], ordered[-2]
-    # A poorly exposed frame can lose twig tips. The highest edge must recur,
-    # even if a third image sees only the lower part of the same silhouette.
-    stable = np.isfinite(second) & (second >= highest - .875)
-    # A single tall feature in an otherwise repeatable sector could be a cloud.
-    # Do not place a physical line below that unresolved feature.
-    heights = np.where(stable, highest, np.where(highest <= coarse + 1., coarse, np.nan))
-    floors = np.where(np.isfinite(heights) | (floors < highest), np.nan, floors)
-    if not (np.isfinite(heights).any() or np.isfinite(floors).any()):
+                'envelope': default, 'sensitivity_curves': curves, 'frames': 1, 'quality': 'estimated'}
+    if not (np.isfinite(heights).any() or np.isfinite(limits).any()):
         return None
+
     def nullable(values):
         return [float(v) if np.isfinite(v) else None for v in values]
-    return {'step_deg': STEP, 'altitudes': nullable(heights), 'image_floor': nullable(floors),
-            'envelope': _estimated_envelope(heights, floors), 'frames': len(measurements), 'quality': 'repeated'}
+    return {'step_deg': STEP, 'altitudes': nullable(heights), 'image_floor': nullable(limits),
+            'envelope': default, 'sensitivity_curves': curves, 'frames': len(measurements), 'quality': 'repeated'}

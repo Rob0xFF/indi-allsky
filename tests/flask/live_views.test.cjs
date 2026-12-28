@@ -486,6 +486,45 @@ test('camera time input skips the elapsed autumn hour and rejects a nonexistent 
     }
 });
 
+test('skyline sensitivity works even behind an obstacle and changes only on release', async () => {
+    const key = 'allsky-companion-targets-3';
+    const targets = [{label: 'North', ra_deg: 12, dec_deg: 88}];
+    const saved = new Map([[key, JSON.stringify(targets)], [key + '-skyline-sensitivity', '9']]);
+    const b = browser('companion', {saved});
+    b.requests.find(r => r.url.searchParams.has('image_only')).reply(status({...frame(1), id: 7}));
+    await b.flush();
+    b.images[0].onload();
+    await b.flush();
+    const requests = () => b.requests.filter(r => r.url.searchParams.has('target_settings'));
+    const reply = async (x, y) => {
+        requests().at(-1).reply({frame: 7, state: 'ready', setup_id: 'a', points: [{x, y}],
+            window_at: '2026-11-07T20:00:10Z', skyline: [{x, y}, {x: .6, y: .5}],
+            windows: [{state: 'none', horizon_basis: 'estimated', track: [], circumpolar: true}]});
+        await b.flush();
+    };
+    assert.equal(requests().at(-1).url.searchParams.get('skyline_sensitivity'), '3');
+    await reply(.1, .2);
+    const select = b.el('target-path-choice'), slider = b.el('skyline-sensitivity');
+    assert.equal(b.el('skyline-tools').hidden, true);
+    select.value = '12,88'; select.change(); await reply(.1, .2);
+    assert.equal(b.el('skyline-tools').hidden, false);
+    assert.equal(b.el('target-geometry').hidden, false);
+    assert.equal(slider.value, '3');
+    const before = requests().length;
+    slider.value = '2'; slider.input(); slider.value = '1'; slider.input();
+    assert.equal(requests().length, before);
+    assert.equal(slider['aria-valuetext'], 'Lowest');
+    slider.change();
+    assert.equal(requests().length, before + 1);
+    assert.equal(requests().at(-1).url.searchParams.get('skyline_sensitivity'), '1');
+    await reply(.25, .05);
+    assert.match(b.el('observed-skyline').d, /^M250.00 50.00/);
+    assert.equal(saved.get(key), JSON.stringify(targets));
+    assert.equal(browser('companion', {saved}).el('skyline-sensitivity').value, '1');
+    select.value = ''; select.change();
+    assert.equal(b.el('skyline-tools').hidden, true);
+});
+
 test('imaging limits validate the horizon and save camera-specific settings including zero', async () => {
     const saved = new Map();
     const b = browser('companion', {saved});
