@@ -67,7 +67,7 @@ def test_historical_visibility_distinguishes_overcast_from_a_local_opening(tmp_p
         result = quality.assess_targets(path, model, TARGETS, night=True, exposure=30, gain=16,
                                         stars=stars, gap=gap, references=history)
         return [r['state'] for r in result]
-    assert assess('warm', deck) == ['overcast'] * 2
+    assert assess('warm', deck) == ['obscured'] * 2
     assert assess('missing', deck, gap=None) == ['unknown'] * 2
     assert assess('cold', deck, gap=31.) == ['unknown'] * 2
     assert assess('flat', np.full_like(deck, 40)) == ['unknown'] * 2
@@ -78,7 +78,7 @@ def test_historical_visibility_distinguishes_overcast_from_a_local_opening(tmp_p
     deck[patch] = np.asarray(Image.open(original))[patch]
     result = assess('opening', deck, stars=40)
     assert result[0] == 'clear'
-    assert result[1] in ('cloudy', 'overcast')
+    assert result[1] in ('cloudy', 'obscured')
 
 
 def test_reference_does_not_override_invalid_input_or_a_missing_archive(tmp_path, model):
@@ -102,10 +102,13 @@ def test_historical_bands_use_previous_visibility_and_independent_overcast_evide
         np.array([1.]), direction, np.array([500]), np.array([500]), np.array([True])))
     vectors = np.repeat([[1., 0., 0.], [0., 1., 0.]], [20, 80], axis=0)
 
-    def assess(local, other, stars=400, gap=30.):
+    def assess(local, other, stars=400, gap=30., contrast=20.):
         def catalog(path, *args, **kwargs):
             hits = np.ones(100) if path == history[0].path else np.r_[np.arange(20) < local, np.arange(80) < other]
-            return vectors, np.full(100, 50.), np.full(100, 4.), hits, np.zeros(100), np.linspace(20, 30, 100)
+            signal = 20. if path == history[0].path else contrast
+            return quality._Evidence(vectors, np.full(100, 50.), np.full(100, 4.), hits,
+                                     np.zeros(100), np.linspace(20, 30, 100), np.arange(100),
+                                     np.full(100, signal), np.full((250, 250), 25., np.float32))
         monkeypatch.setattr(quality, 'frame_star_evidence', catalog)
         return quality.assess_targets('current', model, TARGETS[:1], night=True, exposure=30, gain=16,
                                       stars=stars, gap=gap, references=history)[0]['state']
@@ -113,9 +116,11 @@ def test_historical_bands_use_previous_visibility_and_independent_overcast_evide
     assert assess(19, 0, stars=50, gap=6.) == 'clear'
     assert assess(14, 80) == 'thin_cloud'
     assert assess(3, 80) == 'cloudy'
-    assert assess(1, 16, stars=75, gap=8.) == 'overcast'
-    assert assess(1, 16, stars=75, gap=None) == 'cloudy'
-    assert assess(1, 8, stars=25, gap=None) == 'overcast'
+    assert assess(3, 80, contrast=3.) == 'obscured'
+    assert assess(1, 80) == 'obscured'
+    assert assess(1, 16, stars=75, gap=8.) == 'obscured'
+    assert assess(1, 16, stars=75, gap=None) == 'obscured'
+    assert assess(1, 8, stars=25, gap=None) == 'obscured'
     assert assess(0, 0, stars=0, gap=None) == 'unknown'
 
 
@@ -156,3 +161,70 @@ def test_moon_glare_and_twilight_are_unknown(tmp_path, model, monkeypatch):
     monkeypatch.setattr(quality, '_lights', lambda location, stamp: (-8., None))
     assert all('twilight' in q['reason'] for q in quality.assess_targets(
         path, model, TARGETS, night=True, exposure=30, gain=16))
+
+
+def test_only_marginal_recoveries_wait_for_a_second_exposure():
+    def reading(state, relative, contrast=.95):
+        field = quality._Field(relative, 16, 20, contrast)
+        return quality._Reading(state, 'test', 16, 20, field, field)
+
+    clear = reading('clear', .95)
+    marginal = reading('clear', .84)
+    faded = reading('clear', .84, .65)
+    thin = reading('thin_cloud', .58)
+    cloudy = reading('cloudy', .35)
+    blocked = reading('obscured', .1)
+    assert quality._stabilize(cloudy, clear) == cloudy
+    assert quality._stabilize(blocked, clear) == blocked
+    assert quality._stabilize(clear, blocked) == clear
+    assert quality._stabilize(marginal, cloudy).state == 'thin_cloud'
+    assert quality._stabilize(marginal, marginal) == marginal
+    assert quality._stabilize(thin, blocked).state == 'cloudy'
+    assert quality._stabilize(thin, thin) == thin
+    assert quality._stabilize(faded, clear) == faded
+    assert quality._stabilize(faded, faded).state == 'thin_cloud'
+    assert quality._stabilize(faded, faded._replace(core=None)) == faded
+    assert quality._stabilize(marginal, quality._Reading('unknown', 'test')) == marginal
+
+
+def test_interference_is_local_and_needs_a_recent_frame(tmp_path, model):
+    earlier = dict(model, observed_at=model['observed_at'] - 30)
+    ref = tmp_path / 'previous.png'
+    artificial_frame(ref, earlier, 'clear')
+    path = tmp_path / 'current.png'
+    artificial_frame(path, model, 'clear')
+    gray = np.array(Image.open(path))
+    _, _, tx, ty, _ = quality._target_positions(model, TARGETS)
+    center = (round(tx[0]), round(ty[0]))
+    cv2.circle(gray, center, 90, 62, -1)
+    cv2.circle(gray, (center[0]+30, center[1]), 20, 200, -1)
+    Image.fromarray(gray).save(path)
+
+    def evaluate(seconds):
+        prior = dict(model, observed_at=model['observed_at'] - seconds)
+        previous = quality.Reference(ref, prior, 410, 31.)
+        return quality.assess_targets(path, model, TARGETS, night=True, exposure=30, gain=16, previous=previous)
+
+    first, second = evaluate(30)
+    assert first['state'] == 'unknown' and 'optical interference' in first['reason']
+    assert second['state'] == 'clear'
+    for seconds in (76, 0, -30):
+        assert evaluate(seconds)[0]['state'] == 'cloudy'
+
+
+def test_contrast_uses_same_stars_including_nondetections(tmp_path, model):
+    earlier = dict(model, observed_at=model['observed_at'] - 300)
+    ref = tmp_path / 'clear.png'
+    artificial_frame(ref, earlier, 'clear')
+    path = tmp_path / 'now.png'
+    artificial_frame(path, model, 'cloudy')
+    catalog = quality.frame_star_evidence(path, model)
+    history = [quality.Reference(ref, earlier, 410, 31.)]
+    clear = quality._clear_references(history, TARGETS)
+    _, vectors, *_ = quality._target_positions(model, TARGETS)
+    dark, bright = [quality._field(catalog, d, i, clear, quality.FIELD_RADIUS, 5.5)
+                    for i, d in enumerate(vectors)]
+    assert dark.contrast < .2
+    assert .8 < bright.contrast < 1.2
+    assert 'Median star contrast' in quality.assess_targets(
+        path, model, TARGETS, night=True, exposure=30, gain=16, references=history)[1]['reason']

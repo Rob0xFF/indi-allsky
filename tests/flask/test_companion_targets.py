@@ -282,6 +282,24 @@ def test_quality_history_only_uses_earlier_comparable_images_at_the_same_station
     assert [(ref.path.name, ref.stars, ref.gap) for ref in refs] == [
         ('ref22.jpg', 200, 26.), ('ref21.jpg', 100, 26.)]
 
+    def previous():
+        pose = views.virtualsky_frame_alignment(view, current)
+        return companion.previous_quality_frame(view, current, pose, channels)[0]
+
+    assert previous() is None  # too long a gap
+    add(74, createDate=now - timedelta(seconds=55))
+    add(75, createDate=now - timedelta(seconds=50), exclude=True)
+    assert previous() is None  # never jump over a rejected frame
+    add(76, createDate=now - timedelta(seconds=45), gain=8)
+    assert previous() is None
+    add(77, createDate=now - timedelta(seconds=40),
+        data=dict(frame.data, star_alignment=dict(solution(), id='b'*32)))
+    assert previous() is None
+    add(78, createDate=now - timedelta(seconds=30), stars=0)
+    add(79, createDate=now - timedelta(seconds=20), camera_id=2)
+    assert previous().path.name == 'ref78.jpg'
+    assert previous().stars == 0
+
 
 def test_skyline_slider_selects_same_overlay_and_forecast_without_changing_shared_profile(station, monkeypatch):
     from indi_allsky.flask import companion

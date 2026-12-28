@@ -321,7 +321,7 @@ test('target windows work without alignment and use the camera clock even withou
 });
 
 test('five visibility states use the same target labels, evidence and image markers', async () => {
-    const labels = {clear: 'Clear', thin_cloud: 'Thin clouds', cloudy: 'Cloudy', overcast: 'Overcast', unknown: 'Unassessed'};
+    const labels = {clear: 'Clear', thin_cloud: 'Thin clouds', cloudy: 'Cloudy', obscured: 'Obscured', unknown: 'Unassessed'};
     const targets = Object.keys(labels).map((state, i) => ({label: 'Target ' + i, ra_deg: 40 + i, dec_deg: 20}));
     const saved = new Map([['allsky-companion-targets-3', JSON.stringify(targets)]]);
     const b = browser('companion', {saved});
