@@ -204,6 +204,8 @@ def _strips(config, timed, activity=None, keogram_source=None):
     calibrated = any(isinstance((entry.data or {}).get('star_alignment'), dict) for entry, _ in timed)
     selected = {}
     for entry, dated in timed:
+        if getattr(entry, 'exclude', False):
+            continue
         metadata = entry.data or {}
         if 'star_alignment' in metadata and not isinstance(metadata['star_alignment'], dict):
             continue
@@ -231,7 +233,8 @@ def _strips(config, timed, activity=None, keogram_source=None):
                     data = remap.image(data, solution)
                 kg.keogram_data = None
                 kg.timestamps = []
-                kg.processImage(data, dated.timestamp())
+                if not kg.processImage(data, dated.timestamp()):
+                    continue
                 strips.append(_crop_strip(kg, kg.keogram_data[:, -1:]))
                 times.append(dated.timestamp())
                 break
@@ -296,8 +299,15 @@ def prepare_report(config, camera, date, entries, activity=None, keogram_source=
     recorded_catalogs = [ctx['metrics'] for ctx in recorded
                          if isinstance(ctx, dict) and isinstance(ctx.get('metrics'), list)]
     if recorded_catalogs:
-        metrics = [dict(m, unit=unit) if m.get('kind') == 'temperature' else dict(m)
-                   for m in recorded_catalogs[0]]
+        by_id = {}
+        for catalog in recorded_catalogs:
+            for metric in catalog:
+                if metric['id'] not in by_id:
+                    item = dict(metric)
+                    if item['kind'] == 'temperature':
+                        item['unit'] = unit
+                    by_id[item['id']] = item
+        metrics = list(by_id.values())
     samples = [sample(e, t, slots, unit, config.get('TEMP_DISPLAY', 'c'), metrics) for e, t in timed]
     for index, row in enumerate(samples):
         row.update(camera_uuid=getattr(camera, 'uuid', ''), camera_id=getattr(camera, 'id', None),

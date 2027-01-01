@@ -3,6 +3,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
+import fcntl
 import json
 import sys
 
@@ -12,10 +13,18 @@ import numpy as np
 import pytest
 
 from indi_allsky import night_report_service as reports
+from indi_allsky.events import event_manager
 from indi_allsky.archive_health import ArchiveMonitor, OK, LOW
 from indi_allsky.flask import db
 from indi_allsky.flask.models import (IndiAllSkyDbCameraTable as Camera,
                                      IndiAllSkyDbKeogramTable as Keogram)
+
+
+@pytest.fixture(autouse=True)
+def broadcast(monkeypatch):
+    listener = Mock()
+    monkeypatch.setattr(event_manager, 'broadcast', listener)
+    return listener
 
 
 @pytest.fixture
@@ -54,11 +63,11 @@ def station(tmp_path, monkeypatch):
         yield worker, camera, kg, monitor, prepare, renderer
 
 
-def test_publishes_validated_pair_once_and_preserves_keogram(station):
+def test_publishes_validated_pair_once_and_preserves_keogram(station, broadcast):
     w, camera, kg, _, prepare, render = station
     original = kg.getFilesystemPath().read_bytes()
     source = object()
-    assert reports.build_report(w, camera, kg, keogram_source=source)
+    assert reports.build_report(w, camera, kg, keogram_source=source) is reports.ReportResult.GENERATED
     assert prepare.call_args.kwargs['keogram_source'] is source
     assert reports.report_ready(kg)
     assert kg.data['avg_stars'] == 150
@@ -68,6 +77,35 @@ def test_publishes_validated_pair_once_and_preserves_keogram(station):
     assert render.call_count == 1
     manifest = json.loads(reports.report_paths(kg)['manifest'].read_text())
     assert all(len(file['sha256']) == 64 for file in manifest['files'].values())
+    broadcast.assert_called_once_with('night_report_complete', {
+        'camera_id': camera.id, 'keogram_id': kg.id, 'dayDate': kg.dayDate.isoformat(),
+        'created_at': manifest['created_at'],
+    })
+
+
+def test_failed_notification_keeps_report_ready(station, broadcast):
+    w, camera, kg, _, _, _ = station
+    broadcast.side_effect = OSError('relay unavailable')
+    assert reports.build_report(w, camera, kg)
+    assert reports.report_ready(kg)
+    assert kg.data['night_report']['status'] == 'ready'
+    assert not reports.build_report(w, camera, kg)
+    broadcast.assert_called_once()
+
+
+def test_uncommitted_publication_sends_no_event(station, broadcast, monkeypatch):
+    w, camera, kg, _, _, _ = station
+    commit = db.session.commit
+
+    def fail_ready_commit():
+        if (kg.data.get('night_report') or {}).get('status') == 'ready':
+            raise RuntimeError('database write failed')
+        commit()
+
+    monkeypatch.setattr(db.session, 'commit', fail_ready_commit)
+    assert not reports.build_report(w, camera, kg)
+    assert kg.data['night_report']['status'] == 'waiting'
+    broadcast.assert_not_called()
 
 
 def test_changed_or_missing_csv_is_not_ready_and_can_be_rebuilt(station):
@@ -83,23 +121,25 @@ def test_changed_or_missing_csv_is_not_ready_and_can_be_rebuilt(station):
     assert render.call_count == 3
 
 
-def test_failed_renderer_never_publishes_half_a_pair_and_retries_with_backoff(station):
+def test_failed_renderer_never_publishes_half_a_pair_and_retries_with_backoff(station, broadcast):
     w, camera, kg, _, _, render = station
     original_render = render.side_effect
     def fail(png, csv, **kwargs):
         Image.new('RGB', (240, 240), 'red').save(png)
         raise OSError('write interrupted')
     render.side_effect = fail
-    assert not reports.build_report(w, camera, kg)
+    assert reports.build_report(w, camera, kg) is reports.ReportResult.FAILED
     assert kg.success
     assert not reports.report_ready(kg)
     assert not any(path.exists() for path in reports.report_paths(kg).values())
     assert kg.data['night_report']['next_retry'] > reports.time.time()
     assert not reports.build_report(w, camera, kg)
     assert render.call_count == 1
+    broadcast.assert_not_called()
     render.side_effect = original_render
     assert reports.build_report(w, camera, kg, force=True)
     assert reports.report_ready(kg)
+    broadcast.assert_called_once()
 
 
 def test_failed_forced_refresh_keeps_previous_valid_download(station):
@@ -110,6 +150,106 @@ def test_failed_forced_refresh_keeps_previous_valid_download(station):
     assert not reports.build_report(w, camera, kg, force=True)
     assert reports.report_ready(kg)
     assert previous == {k: p.read_bytes() for k, p in reports.report_paths(kg).items()}
+
+
+@pytest.mark.parametrize('setting', ['CAPTURE_PAUSE', 'FOCUS_MODE', 'shutdown', 'lock'])
+def test_deferred_redraw_is_retried_without_invalidating_previous_report(station, setting):
+    w, camera, kg, _, _, render = station
+    assert reports.build_report(w, camera, kg)
+    reports.save_report_options(camera.id, ['lux'])
+    if setting == 'lock':
+        with (w.image_dir / 'night-report.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert reports.build_report(w, camera, kg, force=True) is reports.ReportResult.BUSY
+    else:
+        if setting == 'shutdown':
+            w._shutdown = True
+        else:
+            w.config[setting] = True
+        assert reports.build_report(w, camera, kg, force=True) is reports.ReportResult.PAUSED
+        w._shutdown = False
+        w.config.pop(setting, None)
+    record = kg.data['night_report']
+    assert record['status'] == 'waiting' and record['failures'] == 0
+    assert reports.report_published(kg) and reports.report_ready(kg)
+    assert render.call_count == 1
+    assert reports.reconcile(w, camera, kg.dayDate)
+    assert render.call_count == 2 and render.call_args.kwargs['selected_metrics'] == ['lux']
+    assert kg.data['night_report']['status'] == 'ready'
+
+
+@pytest.mark.parametrize('result', list(reports.ReportResult))
+def test_queued_redraw_starts_once_and_records_the_reason(station, monkeypatch, result):
+    from indi_allsky.video import VideoWorker
+    from indi_allsky.flask.models import IndiAllSkyDbTaskQueueTable as Task, TaskQueueQueue, TaskQueueState
+
+    w, camera, kg, _, _, _ = station
+    worker = VideoWorker.__new__(VideoWorker)
+    worker.config = w.config
+    task = Task(queue=TaskQueueQueue.VIDEO, state=TaskQueueState.QUEUED, data={
+        'action': 'generateNightReport', 'kwargs': {'camera_id': camera.id, 'keogram_id': kg.id},
+    })
+    db.session.add(task)
+    db.session.commit()
+    started = Mock(wraps=task.setRunning)
+    monkeypatch.setattr(task, 'setRunning', started)
+    monkeypatch.setattr(reports, 'build_report', Mock(return_value=result))
+    worker.processTask({'task_id': task.id})
+    started.assert_called_once_with()
+    db.session.refresh(task)
+    expected = {reports.ReportResult.GENERATED: TaskQueueState.SUCCESS,
+                reports.ReportResult.FAILED: TaskQueueState.FAILED}
+    assert task.state == expected.get(result, TaskQueueState.EXPIRED)
+    assert task.result == result.value
+
+
+def test_deferred_redraw_of_old_keogram_reuses_sources_when_focus_ends(station):
+    w, camera, kg, _, prepare, render = station
+    kg.dayDate = date.today() - timedelta(days=20)
+    db.session.commit()
+    assert reports.build_report(w, camera, kg)
+    reports.save_report_options(camera.id, ['lux'])
+    w.config['FOCUS_MODE'] = True
+    assert reports.build_report(w, camera, kg, force=True) is reports.ReportResult.PAUSED
+    assert reports.report_ready(kg)
+    prepare.side_effect = AssertionError('raw source images have expired')
+    w.config['FOCUS_MODE'] = False
+    assert reports.reconcile_cached(w, camera, date.today(), date.today() - timedelta(days=10))
+    assert render.call_count == 2 and render.call_args.kwargs['selected_metrics'] == ['lux']
+    assert kg.data['night_report']['status'] == 'ready'
+
+
+def test_lock_contention_preserves_active_render_and_retry_deadline(station):
+    w, camera, kg, _, _, render = station
+    original = render.side_effect
+
+    def competing_redraw(*args, **kwargs):
+        state = dict(kg.data['night_report'])
+        assert state['status'] == 'generating'
+        assert reports.build_report(w, camera, kg, force=True) is reports.ReportResult.BUSY
+        assert kg.data['night_report'] == state
+        original(*args, **kwargs)
+
+    render.side_effect = competing_redraw
+    assert reports.build_report(w, camera, kg) is reports.ReportResult.GENERATED
+    assert render.call_count == 1 and reports.report_ready(kg)
+
+
+def test_pause_during_render_defers_without_failure_or_publication(station, broadcast):
+    w, camera, kg, _, _, render = station
+    original = render.side_effect
+
+    def pause(*args, **kwargs):
+        original(*args, **kwargs)
+        w.config['CAPTURE_PAUSE'] = True
+
+    render.side_effect = pause
+    assert reports.build_report(w, camera, kg) is reports.ReportResult.PAUSED
+    record = kg.data['night_report']
+    assert record['status'] == 'waiting' and record['next_retry'] == 0
+    assert not record.get('failures') and not record.get('error')
+    assert not reports.report_ready(kg)
+    broadcast.assert_not_called()
 
 
 def test_archive_pause_daytime_and_remote_camera_are_skipped(station):
@@ -143,7 +283,7 @@ def test_deletion_during_render_does_not_publish_orphan_sidecars(station):
         db.session.delete(kg)
         db.session.commit()
     render.side_effect = removed
-    assert not reports.build_report(w, camera, kg)
+    assert reports.build_report(w, camera, kg) is reports.ReportResult.SKIPPED
     assert not any(p.exists() for p in paths.values())
 
 
@@ -182,7 +322,7 @@ def test_archive_scan_backfills_existing_keogram_without_rebuilding_movies(stati
     assert render.call_count == 1
 
 
-def test_selection_redraw_reuses_cache_after_source_images_expire(station):
+def test_selection_redraw_reuses_cache_after_source_images_expire(station, broadcast):
     w, camera, kg, _, prepare, render = station
     assert reports.report_options(camera.id) is None
     reports.save_report_options(camera.id, ['lux'])
@@ -194,6 +334,7 @@ def test_selection_redraw_reuses_cache_after_source_images_expire(station):
     assert prepare.call_count == 1
     assert render.call_args.kwargs['selected_metrics'] == ['air_temperature', 'dew_point']
     assert reports.report_ready(kg)
+    assert broadcast.call_count == 2
 
 
 def test_corrupt_cache_falls_back_to_original_frames(station):
@@ -212,7 +353,7 @@ def test_selection_changed_during_render_cannot_publish_stale_report(station):
         original(*args, **kwargs)
         reports.save_report_options(camera.id, ['sky_temperature'])
     render.side_effect = change_selection
-    assert not reports.build_report(w, camera, kg)
+    assert reports.build_report(w, camera, kg) is reports.ReportResult.SUPERSEDED
     assert not reports.report_ready(kg)
     assert not any(path.exists() for path in reports.report_paths(kg).values())
     assert kg.data['night_report']['next_retry'] == 0

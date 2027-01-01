@@ -229,17 +229,22 @@ def test_prepare_uses_recorded_metric_catalog_and_excludes_unavailable_sensors(m
                              pressure_display='hPa', sensor_valid_mask=(1 << 25) | (1 << 10)))
     observation.exposure = 30
     camera = SimpleNamespace(name='Moved camera', uuid='abc', id=2, latitude=40, longitude=-3, elevation=500)
-    report = data.prepare_report({'TEMP_DISPLAY': 'c'}, camera, date(2026, 11, 14), [observation])
+    # A sensor plugged in partway through the night is still available.
+    earlier = frame(datetime(2026, 11, 14, 19), {
+        'night_report_context': dict(context, sensors={}, metrics=[]), 'utc_offset': 3600,
+    }, number=0)
+    report = data.prepare_report({'TEMP_DISPLAY': 'c'}, camera, date(2026, 11, 14), [earlier, observation])
     by_id = {metric['id']: metric for metric in report['metrics']}
     assert set(by_id) == {'lux', 'sensor_user_20'}
     assert by_id['sensor_user_20']['unit'] == '°C'
     assert by_id['sensor_user_20']['label'] == 'Historical body temperature'
-    assert report['samples'][0]['sensor_user_20'] == 10
-    assert report['samples'][0]['lux'] == 0
+    assert report['samples'][0]['sensor_user_20'] is None
+    assert report['samples'][1]['sensor_user_20'] == 10
+    assert report['samples'][1]['lux'] == 0
     assert report['timezone_name'] == 'Europe/Berlin'
-    assert report['samples'][0]['camera_uuid'] == 'abc'
-    assert report['samples'][0]['time_reference'] == 'recorded_capture_time'
-    assert report['samples'][0]['exposure_seconds'] == 30
+    assert report['samples'][1]['camera_uuid'] == 'abc'
+    assert report['samples'][1]['time_reference'] == 'recorded_capture_time'
+    assert report['samples'][1]['exposure_seconds'] == 30
 
 
 def test_reassigned_extra_sensor_slot_is_not_mislabeled_as_old_measurement():

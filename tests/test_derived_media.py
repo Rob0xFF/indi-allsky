@@ -70,6 +70,16 @@ def test_six_day_frames_generate_a_real_keogram_and_thumbnail(station):
     assert not media.reconcile(w,c,day,False)
 
 
+def test_night_report_only_associates_frames_that_added_a_column(station):
+    worker, camera, _, _, _, frames = station
+    frames(6, night=True)
+    entries = Frame.query.filter_by(camera_id=camera.id).order_by(Frame.id).all()
+    kg = media.make_keogram(worker.config, skip=4)
+    media.process_frames(worker.config, entries, kg, None)
+    assert kg.report_entries == entries[4:]
+    assert len(kg.report_entries) == len(kg.timestamps) == 2
+
+
 def test_corrupt_keogram_repaired_without_touching_valid_sibling(station):
     w,c,_,day,monitor,frames=station
     frames(night=True)

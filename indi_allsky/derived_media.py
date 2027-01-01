@@ -109,10 +109,7 @@ def process_frames(config, entries, kg, stg, checkpoint=None):
                 if solution:
                     kg.x_offset = kg.y_offset = 0
                     strip_image = remap.image(data, solution)
-                previous_data = getattr(kg, 'keogram_data', None)
-                previous_width = previous_data.shape[1] if previous_data is not None else 1
-                kg.processImage(strip_image, path.stat().st_mtime)
-                if getattr(kg, 'keogram_data', None) is not None and kg.keogram_data.shape[1] > previous_width:
+                if kg.processImage(strip_image, path.stat().st_mtime):
                     if not hasattr(kg, 'report_entries'):
                         kg.report_entries = []
                     kg.report_entries.append(entry)
